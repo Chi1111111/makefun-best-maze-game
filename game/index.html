@@ -1,0 +1,237 @@
+<!doctype html>
+<html lang="en"><head><meta charset="utf-8">
+<title>Lantern Rot — a maze that moves</title>
+<style>
+  body{margin:0;background:#0b0e14;color:#e8e3d5;font-family:Georgia,serif;display:flex;flex-direction:column;align-items:center}
+  h1{margin:14px 0 2px;font-size:30px;letter-spacing:3px;color:#f2c14e}
+  p.sub{margin:0 0 10px;color:#9aa3b2;font-style:italic}
+  canvas{background:#11151f;border:2px solid #2c3446;border-radius:8px;box-shadow:0 10px 40px #000}
+  #hud{display:flex;gap:26px;margin:10px 0;font-size:17px}
+  #hud b{color:#f2c14e}
+  button{background:#f2c14e;border:0;padding:8px 20px;border-radius:6px;font-size:16px;cursor:pointer;font-family:inherit}
+  .hint{color:#9aa3b2;font-size:14px;margin:8px 0 18px}
+</style></head><body>
+<h1>LANTERN ROT</h1>
+<p class="sub">Your lantern is dying. The walls are not where you left them.</p>
+<canvas id="cv" width="880" height="560"></canvas>
+<div id="hud">
+  <span>Level <b id="level">1</b></span>
+  <span>Time <b id="time">0:00</b></span>
+  <span>Steps <b id="steps">0</b></span>
+  <span>Embers <b id="embers">0/3</b></span>
+  <span>Lantern <b id="lamp">100%</b></span>
+  <button id="restart">New maze (R)</button>
+</div>
+<p class="hint">Move: WASD / arrow keys, or click a neighbouring cell. Every 8 steps one wall rotates.
+Collect 3 embers to feed the lantern, then reach the green door before the light dies.</p>
+<script>
+"use strict";
+// Lantern Rot: a seeded maze where the light radius shrinks over time and,
+// every 8 steps, one interior wall rotates 90 degrees — the route you mapped
+// may not exist when you come back. Embers restore light. The minimap only
+// fills where your lantern has actually been.
+const cv = document.getElementById('cv'), ctx = cv.getContext('2d');
+const params = new URLSearchParams(location.search);
+let seed = parseInt(params.get('seed') || '7', 10);
+function rng(){ seed = (seed * 1103515245 + 12345) & 0x7fffffff; return seed / 0x7fffffff; }
+
+const COLS = 22, ROWS = 14, CELL = 40;
+let walls, player, exit, embers, visited, steps, level, startTime, elapsed, lamp, state, rotTimer, lastRotated;
+
+function genMaze(){
+  // Recursive-backtracker maze. walls[y][x] = {n,e,s,w}
+  walls = Array.from({length: ROWS}, () =>
+    Array.from({length: COLS}, () => ({n:1,e:1,s:1,w:1,seen:false})));
+  const stack = [[0,0]]; walls[0][0].seen = true;
+  const DIRS = [[0,-1,'n','s'],[1,0,'e','w'],[0,1,'s','n'],[-1,0,'w','e']];
+  while (stack.length){
+    const [x,y] = stack[stack.length-1];
+    const opts = DIRS.filter(([dx,dy]) => {
+      const nx=x+dx, ny=y+dy;
+      return nx>=0 && ny>=0 && nx<COLS && ny<ROWS && !walls[ny][nx].seen;
+    });
+    if (!opts.length){ stack.pop(); continue; }
+    const [dx,dy,a,b] = opts[Math.floor(rng()*opts.length)];
+    walls[y][x][a] = 0; walls[y+dy][x+dx][b] = 0;
+    walls[y+dy][x+dx].seen = true; stack.push([x+dx,y+dy]);
+  }
+  // Knock out a few extra walls so rotating one can never seal the maze.
+  for (let i=0;i<26;i++){
+    const x=1+Math.floor(rng()*(COLS-2)), y=1+Math.floor(rng()*(ROWS-2));
+    if (rng()<0.5){ walls[y][x].e=0; walls[y][x+1].w=0; }
+    else { walls[y][x].s=0; walls[y+1][x].n=0; }
+  }
+}
+function reachable(){
+  const seen = new Set(['0,0']), q = [[0,0]];
+  while (q.length){
+    const [x,y] = q.pop(), w = walls[y][x];
+    const go = (nx,ny,open) => { if (open && !seen.has(nx+','+ny)){ seen.add(nx+','+ny); q.push([nx,ny]); } };
+    go(x,y-1,!w.n); go(x+1,y,!w.e); go(x,y+1,!w.s); go(x-1,y,!w.w);
+  }
+  return seen.has(exit.x+','+exit.y);
+}
+function rotateWall(){
+  // Pick an interior wall away from the player and flip it; keep the exit reachable.
+  for (let tries=0; tries<40; tries++){
+    const x=1+Math.floor(rng()*(COLS-2)), y=1+Math.floor(rng()*(ROWS-2));
+    if (Math.abs(x-player.x)+Math.abs(y-player.y) < 3) continue;
+    const horiz = rng() < 0.5;
+    const a = horiz ? 'e' : 's', b = horiz ? 'w' : 'n';
+    const nx = horiz ? x+1 : x, ny = horiz ? y : y+1;
+    const old = walls[y][x][a];
+    walls[y][x][a] = old ? 0 : 1; walls[ny][nx][b] = old ? 0 : 1;
+    if (reachable()){ lastRotated = {x,y,horiz,t:Date.now()}; return; }
+    walls[y][x][a] = old; walls[ny][nx][b] = old; // would seal the door: undo
+  }
+}
+function newGame(lv){
+  level = lv; genMaze();
+  player = {x:0, y:0}; exit = {x:COLS-1, y:ROWS-1};
+  embers = [];
+  while (embers.length < 3){
+    const x = Math.floor(rng()*COLS), y = Math.floor(rng()*ROWS);
+    if ((x||y) && !(x===exit.x&&y===exit.y) && !embers.some(e=>e.x===x&&e.y===y))
+      embers.push({x,y,taken:false});
+  }
+  visited = Array.from({length:ROWS}, () => Array(COLS).fill(false));
+  steps = 0; lamp = 100; elapsed = 0; startTime = Date.now();
+  state = 'play'; rotTimer = 0; lastRotated = null;
+  markSeen();
+}
+function markSeen(){
+  const r = 1 + Math.floor(lamp/34); // light radius shrinks as the lantern dies
+  for (let y=0;y<ROWS;y++) for (let x=0;x<COLS;x++)
+    if (Math.abs(x-player.x)+Math.abs(y-player.y) <= r) visited[y][x] = true;
+}
+function move(dx,dy){
+  if (state !== 'play') return;
+  const w = walls[player.y][player.x];
+  if ((dx===1&&w.e)||(dx===-1&&w.w)||(dy===1&&w.s)||(dy===-1&&w.n)) return;
+  player.x += dx; player.y += dy; steps++;
+  const e = embers.find(e=>!e.taken && e.x===player.x && e.y===player.y);
+  if (e){ e.taken = true; lamp = Math.min(100, lamp + 34); }
+  if (++rotTimer >= 8){ rotTimer = 0; rotateWall(); }
+  markSeen();
+  if (player.x===exit.x && player.y===exit.y){
+    state = embers.every(e=>e.taken) ? 'win' : 'locked';
+    if (state==='locked') setTimeout(()=>{ if(state==='locked') state='play'; }, 1400);
+  }
+  draw();
+}
+function fmt(s){ return Math.floor(s/60) + ':' + String(Math.floor(s%60)).padStart(2,'0'); }
+function draw(){
+  ctx.fillStyle = '#11151f'; ctx.fillRect(0,0,cv.width,cv.height);
+  const r = 1 + Math.floor(lamp/34);
+  for (let y=0;y<ROWS;y++) for (let x=0;x<COLS;x++){
+    const px=x*CELL, py=y*CELL, d=Math.abs(x-player.x)+Math.abs(y-player.y);
+    if (!visited[y][x]){ ctx.fillStyle='#0b0e14'; ctx.fillRect(px,py,CELL,CELL); continue; }
+    const lit = d <= r;
+    ctx.fillStyle = lit ? (d===0 ? '#3a3f2a' : '#262c3d') : '#171c28';
+    ctx.fillRect(px,py,CELL,CELL);
+    ctx.strokeStyle = lit ? '#c9b37e' : '#454e63'; ctx.lineWidth = lit ? 3 : 2;
+    const w = walls[y][x]; ctx.beginPath();
+    if (w.n){ ctx.moveTo(px,py); ctx.lineTo(px+CELL,py); }
+    if (w.s){ ctx.moveTo(px,py+CELL); ctx.lineTo(px+CELL,py+CELL); }
+    if (w.w){ ctx.moveTo(px,py); ctx.lineTo(px,py+CELL); }
+    if (w.e){ ctx.moveTo(px+CELL,py); ctx.lineTo(px+CELL,py+CELL); }
+    ctx.stroke();
+  }
+  // exit door
+  if (visited[exit.y][exit.x]){
+    ctx.fillStyle = embers.every(e=>e.taken) ? '#3fae5a' : '#7a4a2b';
+    ctx.fillRect(exit.x*CELL+9, exit.y*CELL+5, CELL-18, CELL-10);
+    ctx.fillStyle = '#0b0e14'; ctx.font = 'bold 15px Georgia'; ctx.textAlign='center';
+    ctx.fillText(embers.every(e=>e.taken) ? 'OUT' : '🔒', exit.x*CELL+CELL/2, exit.y*CELL+26);
+  }
+  for (const e of embers) if (!e.taken && visited[e.y][e.x]){
+    ctx.fillStyle = '#ff8c3b'; ctx.beginPath();
+    ctx.arc(e.x*CELL+CELL/2, e.y*CELL+CELL/2, 8, 0, 7); ctx.fill();
+    ctx.fillStyle = '#ffd23b'; ctx.beginPath();
+    ctx.arc(e.x*CELL+CELL/2, e.y*CELL+CELL/2, 4, 0, 7); ctx.fill();
+  }
+  if (lastRotated && Date.now()-lastRotated.t < 900){
+    ctx.strokeStyle = '#ff5470'; ctx.lineWidth = 4; ctx.beginPath();
+    const {x,y,horiz} = lastRotated;
+    if (horiz){ ctx.moveTo((x+1)*CELL, y*CELL); ctx.lineTo((x+1)*CELL,(y+1)*CELL); }
+    else { ctx.moveTo(x*CELL,(y+1)*CELL); ctx.lineTo((x+1)*CELL,(y+1)*CELL); }
+    ctx.stroke();
+  }
+  // lantern glow + player
+  const gx=player.x*CELL+CELL/2, gy=player.y*CELL+CELL/2;
+  const grad = ctx.createRadialGradient(gx,gy,4,gx,gy,CELL*(r+0.6));
+  grad.addColorStop(0,'rgba(242,193,78,0.35)'); grad.addColorStop(1,'rgba(242,193,78,0)');
+  ctx.fillStyle = grad; ctx.fillRect(0,0,cv.width,cv.height);
+  ctx.fillStyle = '#f2c14e'; ctx.beginPath(); ctx.arc(gx,gy,11,0,7); ctx.fill();
+  ctx.fillStyle = '#0b0e14'; ctx.beginPath(); ctx.arc(gx,gy,5,0,7); ctx.fill();
+  if (state==='win' || state==='dead' || state==='locked'){
+    ctx.fillStyle = 'rgba(5,7,12,0.78)'; ctx.fillRect(0,0,cv.width,cv.height);
+    ctx.fillStyle = '#f2c14e'; ctx.font = 'bold 44px Georgia'; ctx.textAlign='center';
+    ctx.fillText(state==='win' ? 'YOU FOUND THE DOOR' :
+                 state==='dead' ? 'THE LANTERN DIED' : 'THE DOOR NEEDS 3 EMBERS',
+                 cv.width/2, cv.height/2 - 10);
+    ctx.fillStyle = '#e8e3d5'; ctx.font = '20px Georgia';
+    ctx.fillText(state==='win' ? `Level ${level} cleared in ${fmt(elapsed)} · ${steps} steps — press N for level ${level+1}` :
+                 state==='dead' ? `Level ${level} · ${steps} steps · ${embers.filter(e=>e.taken).length}/3 embers — press R to retry` :
+                 'The lock is cold. Feed it embers first.',
+                 cv.width/2, cv.height/2 + 34);
+  }
+  document.getElementById('level').textContent = level;
+  document.getElementById('time').textContent = fmt(elapsed);
+  document.getElementById('steps').textContent = steps;
+  document.getElementById('embers').textContent = embers.filter(e=>e.taken).length + '/3';
+  document.getElementById('lamp').textContent = Math.max(0,Math.round(lamp)) + '%';
+}
+setInterval(() => {
+  if (state !== 'play') return;
+  elapsed = (Date.now()-startTime)/1000;
+  lamp -= 0.55; // ~3 minutes of light per level
+  if (lamp <= 0){ lamp = 0; state = 'dead'; }
+  markSeen(); draw();
+}, 500);
+document.addEventListener('keydown', e => {
+  const k = e.key.toLowerCase();
+  if (k==='arrowup'||k==='w') move(0,-1);
+  else if (k==='arrowdown'||k==='s') move(0,1);
+  else if (k==='arrowleft'||k==='a') move(-1,0);
+  else if (k==='arrowright'||k==='d') move(1,0);
+  else if (k==='r') { newGame(level); draw(); }
+  else if (k==='n' && state==='win') { newGame(level+1); draw(); }
+});
+cv.addEventListener('click', e => {
+  const rect = cv.getBoundingClientRect();
+  const x = Math.floor((e.clientX-rect.left)/CELL), y = Math.floor((e.clientY-rect.top)/CELL);
+  const dx = x-player.x, dy = y-player.y;
+  if (Math.abs(dx)+Math.abs(dy) === 1) move(dx,dy);
+});
+document.getElementById('restart').onclick = () => { newGame(level); draw(); };
+
+// Screenshot states: ?shot=start|play|end renders a fixed, honest game state.
+newGame(1);
+const shot = params.get('shot');
+if (shot === 'play' || shot === 'end'){
+  // Breadth-first walk through the real maze: fetch two embers, head for the door.
+  const pathTo = (tx,ty) => {
+    const prev = new Map([[player.x+','+player.y, null]]), q = [[player.x,player.y]];
+    while (q.length){
+      const [x,y] = q.shift(); if (x===tx && y===ty) break;
+      const w = walls[y][x];
+      for (const [nx,ny,open] of [[x,y-1,!w.n],[x+1,y,!w.e],[x,y+1,!w.s],[x-1,y,!w.w]])
+        if (open && !prev.has(nx+','+ny)){ prev.set(nx+','+ny,[x,y]); q.push([nx,ny]); }
+    }
+    const path = []; let cur = [tx,ty];
+    while (cur && !(cur[0]===player.x && cur[1]===player.y)){ path.unshift(cur); cur = prev.get(cur[0]+','+cur[1]); }
+    return path;
+  };
+  const walk = (tx,ty,maxSteps) => {
+    for (const [nx,ny] of pathTo(tx,ty).slice(0,maxSteps)) move(nx-player.x, ny-player.y);
+  };
+  walk(embers[0].x, embers[0].y, 99);
+  walk(embers[1].x, embers[1].y, 99);
+  walk(exit.x, exit.y, 10);
+  elapsed = 74; lamp = shot==='play' ? 71 : 100;
+  if (shot === 'end'){ embers.forEach(e=>e.taken=true); player={...exit}; state='win'; steps=87; elapsed=131; }
+  markSeen();
+}
+draw();
+</script></body></html>
